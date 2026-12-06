@@ -1,0 +1,181 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ConfigFile, FileEntry, ManifestInfo } from '../schema/repo-map.js';
+import { parseJsonc } from './jsonc.js';
+
+export interface ManifestScanResult {
+  manifests: ManifestInfo[];
+  config: ConfigFile[];
+  packageManager: string | null;
+}
+
+interface PackageJson {
+  name?: unknown;
+  version?: unknown;
+  scripts?: unknown;
+  dependencies?: unknown;
+  devDependencies?: unknown;
+  workspaces?: unknown;
+  main?: unknown;
+  module?: unknown;
+  bin?: unknown;
+  exports?: unknown;
+  packageManager?: unknown;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function normalizeBin(value: unknown): string[] | undefined {
+  if (typeof value === 'string') return [value];
+  if (isRecord(value)) {
+    const values = Object.values(value).filter(
+      (item): item is string => typeof item === 'string',
+    );
+    return values.length > 0 ? values : undefined;
+  }
+  return undefined;
+}
+
+function normalizeWorkspaces(value: unknown): string[] | undefined {
+  if (Array.isArray(value)) {
+    const patterns = value.filter((item): item is string => typeof item === 'string');
+    return patterns.length > 0 ? patterns : undefined;
+  }
+  if (isRecord(value) && Array.isArray(value.packages)) {
+    const patterns = value.packages.filter(
+      (item): item is string => typeof item === 'string',
+    );
+    return patterns.length > 0 ? patterns : undefined;
+  }
+  return undefined;
+}
+
+function normalizeScripts(value: unknown): ManifestInfo['scripts'] {
+  if (!isRecord(value)) return undefined;
+  const scripts = Object.entries(value)
+    .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    .map(([name, command]) => ({ name, command }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return scripts.length > 0 ? scripts : undefined;
+}
+
+function normalizeDependencyNames(value: unknown): string[] | undefined {
+  if (!isRecord(value)) return undefined;
+  const names = Object.keys(value).sort();
+  return names.length > 0 ? names : undefined;
+}
+
+function classifyConfig(relPath: string): string | null {
+  const base = path.posix.basename(relPath);
+  const lower = base.toLowerCase();
+
+  if (lower === '.editorconfig') return 'editorconfig';
+  if (lower === 'dockerfile' || lower.startsWith('dockerfile.')) return 'docker';
+  if (/^docker-compose.*\.ya?ml$/.test(lower)) return 'docker-compose';
+  if (
+    relPath.startsWith('.github/workflows/') &&
+    (lower.endsWith('.yml') || lower.endsWith('.yaml'))
+  ) {
+    return 'ci';
+  }
+  if (lower === '.gitlab-ci.yml') return 'ci';
+  if (lower === 'makefile') return 'make';
+  if (
+    /^(eslint|prettier|vitest|jest|playwright|cypress|tailwind|postcss|vite|next|nuxt|astro|svelte|webpack|rollup|tsup|babel)\.config\.(js|mjs|cjs|ts|mts|cts)$/.test(
+      lower,
+    )
+  ) {
+    return 'tool-config';
+  }
+  if (lower.startsWith('.eslintrc')) return 'eslint';
+  if (lower.startsWith('.prettierrc')) return 'prettier';
+  if (lower === 'codeowners' || relPath.endsWith('/CODEOWNERS')) return 'ownership';
+
+  return null;
+}
+
+function detectPackageManager(
+  root: string,
+  manifests: readonly ManifestInfo[],
+): string | null {
+  const rootManifest = manifests.find((manifest) => manifest.path === 'package.json');
+  if (rootManifest?.packageManager) return rootManifest.packageManager;
+
+  const lockfiles: Array<[string, string]> = [
+    ['pnpm-lock.yaml', 'pnpm'],
+    ['yarn.lock', 'yarn'],
+    ['bun.lockb', 'bun'],
+    ['package-lock.json', 'npm'],
+  ];
+
+  for (const [name, manager] of lockfiles) {
+    if (fs.existsSync(path.join(root, name))) return manager;
+  }
+
+  return null;
+}
+
+export function readManifests(
+  root: string,
+  files: readonly FileEntry[],
+): ManifestScanResult {
+  const manifests: ManifestInfo[] = [];
+  const packagePaths = files
+    .filter((file) => path.posix.basename(file.path) === 'package.json')
+    .map((file) => file.path)
+    .sort()
+    .slice(0, 40);
+
+  for (const relPath of packagePaths) {
+    const absolutePath = path.join(root, relPath);
+    try {
+      const parsed = parseJsonc<PackageJson>(fs.readFileSync(absolutePath, 'utf8'));
+      if (!parsed) continue;
+
+      manifests.push({
+        path: relPath,
+        kind: 'package.json',
+        name: asString(parsed.name),
+        version: asString(parsed.version),
+        scripts: normalizeScripts(parsed.scripts),
+        dependencies: normalizeDependencyNames(parsed.dependencies),
+        devDependencies: normalizeDependencyNames(parsed.devDependencies),
+        workspaces: normalizeWorkspaces(parsed.workspaces),
+        main: asString(parsed.main),
+        module: asString(parsed.module),
+        bin: normalizeBin(parsed.bin),
+        hasExports: parsed.exports !== undefined,
+        packageManager:
+          typeof parsed.packageManager === 'string'
+            ? parsed.packageManager.split('@')[0]
+            : undefined,
+      });
+    } catch {
+      // A broken package.json should not abort the scan.
+    }
+  }
+
+  for (const file of files) {
+    const base = path.posix.basename(file.path);
+    if (!/^(tsconfig|jsconfig)(\.[\w-]+)?\.json$/.test(base)) continue;
+    manifests.push({ path: file.path, kind: base.startsWith('tsconfig') ? 'tsconfig.json' : 'jsconfig.json' });
+  }
+
+  const config: ConfigFile[] = [];
+  for (const file of files) {
+    const kind = classifyConfig(file.path);
+    if (kind) config.push({ path: file.path, kind });
+  }
+
+  return {
+    manifests,
+    config: config.sort((a, b) => a.path.localeCompare(b.path)),
+    packageManager: detectPackageManager(root, manifests),
+  };
+}

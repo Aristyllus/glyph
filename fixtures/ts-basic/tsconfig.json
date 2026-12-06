@@ -1,0 +1,8 @@
+{
+  // Fixture tsconfig with a comment to exercise lenient JSON parsing.
+  "compilerOptions": {
+    "target": "ES2022",
+    "strict": true
+  },
+  "include": ["src"]
+}
