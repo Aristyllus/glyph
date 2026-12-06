@@ -11,3 +11,7 @@ coverage/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local-only agent notes (never commit)
+/AGENTS.md
+
