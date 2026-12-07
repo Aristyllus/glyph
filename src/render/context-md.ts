@@ -1,5 +1,7 @@
-import type { RepoMap } from '../schema/repo-map.js';
+import type { ManifestInfo, RepoMap } from '../schema/repo-map.js';
 import { formatBytes } from '../core/fs.js';
+import { hasWorkspacePatterns, matchWorkspacePackage } from '../core/workspaces.js';
+import { keyDirectories, startHereItems } from './orientation.js';
 
 function installCommand(packageManager: string | null): string {
   switch (packageManager) {
@@ -27,6 +29,34 @@ function runCommand(packageManager: string | null, script: string): string {
   }
 }
 
+function runWorkspaceCommand(
+  packageManager: string | null,
+  manifest: ManifestInfo,
+  script: string,
+): string {
+  const packageName = manifest.name;
+  const directory = manifest.path.slice(0, -'package.json'.length).replace(/\/$/, '') || '.';
+
+  switch (packageManager) {
+    case 'pnpm':
+      return packageName
+        ? `pnpm --filter ${packageName} run ${script}`
+        : `pnpm --dir ${directory} run ${script}`;
+    case 'yarn':
+      return packageName
+        ? `yarn workspace ${packageName} ${script}`
+        : `yarn run --cwd ${directory} ${script}`;
+    case 'bun':
+      return `bun run --cwd ${directory} ${script}`;
+    case 'npm':
+      return packageName
+        ? `npm run ${script} -w ${packageName}`
+        : `npm run ${script} --prefix ${directory}`;
+    default:
+      return `npm run ${script} --prefix ${directory}`;
+  }
+}
+
 function gitSummary(map: RepoMap): string {
   if (!map.git.branch && !map.git.commit) return 'not a git repository';
 
@@ -41,13 +71,24 @@ function gitSummary(map: RepoMap): string {
 export function renderContextMarkdown(map: RepoMap): string {
   const lines: string[] = [];
   const rootPackage = map.manifests.find(
-    (manifest) => manifest.path === 'package.json',
+    (manifest) => manifest.path === 'package.json' && manifest.kind === 'package.json',
   );
-  const workspacePackages = map.manifests.filter(
+  const nestedPackages = map.manifests.filter(
     (manifest) => manifest.kind === 'package.json' && manifest.path !== 'package.json',
   );
+  const workspacePatternList = rootPackage?.workspaces ?? [];
+  const matchingWorkspace = hasWorkspacePatterns(workspacePatternList);
+  const workspacePackages = matchingWorkspace
+    ? nestedPackages.filter((manifest) => matchWorkspacePackage(manifest.path, workspacePatternList))
+    : nestedPackages;
   const scripts = rootPackage?.scripts ?? [];
   const packageManager = map.repo.packageManager;
+  const truncation = map.repo.truncation;
+  const summaryMode = truncation.summaryMode;
+  const renderedWorkspacePackages = summaryMode ? workspacePackages.slice(0, 20) : workspacePackages;
+  const renderedEntryPoints = summaryMode ? map.entryPoints.slice(0, 20) : map.entryPoints;
+  const renderedManifests = summaryMode ? map.manifests.slice(0, 20) : map.manifests;
+  const renderedConfig = summaryMode ? map.config.slice(0, 20) : map.config;
 
   lines.push(`# Context: ${map.target.name}`);
   lines.push('');
@@ -65,10 +106,55 @@ export function renderContextMarkdown(map: RepoMap): string {
   );
   if (map.languages.length > 0) {
     const languages = map.languages
-      .slice(0, 5)
+      .slice(0, summaryMode ? 3 : 5)
       .map((language) => `${language.name} ${language.percentage}%`)
       .join(', ');
     lines.push(`- Languages: ${languages}`);
+  }
+  lines.push('');
+
+  if (truncation.truncated || summaryMode) {
+    lines.push('## Scan coverage');
+    lines.push('');
+    if (summaryMode) lines.push('- Summary mode: enabled; rendered lists are capped.');
+    if (truncation.truncated) {
+      lines.push('**WARNING:** Scan truncated; results are partial.');
+      lines.push(`- Reasons: ${truncation.reasons.map((reason) => `\`${reason}\``).join(', ') || 'unknown'}`);
+      lines.push(`- Files scanned: ${map.repo.scannedFiles}`);
+      lines.push(`- Discovered files seen: ${map.repo.discoveredFiles}${truncation.discoveredComplete ? '' : '+'}`);
+      lines.push(`- Omitted files: ${truncation.omittedFiles}${truncation.discoveredComplete ? '' : '+'}`);
+      lines.push(`- Omitted directories: ${truncation.omittedDirectories}${truncation.discoveredComplete ? '' : '+'}`);
+      lines.push(`- Max files: ${truncation.maxFiles}`);
+      lines.push(`- Max depth: ${truncation.maxDepth}`);
+      lines.push(`- Scan time budget (ms): ${truncation.scanTimeBudgetMs}`);
+      for (const warning of truncation.warnings) lines.push(`- ${warning}`);
+    }
+    lines.push('');
+  }
+
+  lines.push('## Start here');
+  lines.push('');
+  const startHere = startHereItems(map, summaryMode);
+  if (startHere.length === 0) {
+    lines.push('No reading order could be derived from scanned files.');
+  } else {
+    let startHereRank = 1;
+    for (const item of startHere) {
+      lines.push(`${startHereRank}. \`${item.path}\` — ${item.note}`);
+      startHereRank += 1;
+    }
+  }
+  lines.push('');
+
+  lines.push('## Key directories');
+  lines.push('');
+  const renderedKeyDirectories = keyDirectories(map, summaryMode);
+  if (renderedKeyDirectories.length === 0) {
+    lines.push('No key directories detected.');
+  } else {
+    for (const directory of renderedKeyDirectories) {
+      lines.push(`- \`${directory.path}\` — ${directory.explanation}`);
+    }
   }
   lines.push('');
 
@@ -110,13 +196,47 @@ export function renderContextMarkdown(map: RepoMap): string {
     lines.push('');
   }
 
+  if (workspacePackages.length > 0) {
+    lines.push('## Workspace packages');
+    lines.push('');
+    for (const pkg of renderedWorkspacePackages) {
+      const directory = pkg.path.slice(0, -'package.json'.length).replace(/\/$/, '');
+      const label = pkg.name ?? directory;
+      lines.push(`### \`${label}\``);
+      lines.push('');
+      lines.push(`- Directory: \`${directory || '.'}\``);
+      if (pkg.version) lines.push(`- Version: \`${pkg.version}\``);
+      if (pkg.scripts && pkg.scripts.length > 0) {
+        lines.push('');
+        lines.push('| Script | Command | Run |');
+        lines.push('| --- | --- | --- |');
+        for (const script of pkg.scripts) {
+          lines.push(
+            `| \`${script.name}\` | \`${script.command}\` | \`${runWorkspaceCommand(packageManager, pkg, script.name)}\` |`,
+          );
+        }
+      } else {
+        lines.push('- Scripts: not detected');
+      }
+      lines.push('');
+    }
+    if (renderedWorkspacePackages.length < workspacePackages.length) {
+      lines.push(`- …and ${workspacePackages.length - renderedWorkspacePackages.length} more packages`);
+    }
+  }
+
   lines.push('## Entry points');
   lines.push('');
   if (map.entryPoints.length === 0) {
     lines.push('No entry points detected.');
   } else {
-    for (const entryPoint of map.entryPoints) {
-      lines.push(`- \`${entryPoint.path}\` — ${entryPoint.reason}`);
+    for (const entryPoint of renderedEntryPoints) {
+      lines.push(
+        `- \`${entryPoint.path}\` — ${entryPoint.reason}; confidence: ${entryPoint.confidence}; ${entryPoint.confidenceReason}`,
+      );
+    }
+    if (renderedEntryPoints.length < map.entryPoints.length) {
+      lines.push(`- …and ${map.entryPoints.length - renderedEntryPoints.length} more`);
     }
   }
   lines.push('');
@@ -128,7 +248,7 @@ export function renderContextMarkdown(map: RepoMap): string {
   } else {
     lines.push('| Path | Files | Size |');
     lines.push('| --- | ---: | ---: |');
-    for (const directory of map.layout.slice(0, 10)) {
+    for (const directory of map.layout.slice(0, summaryMode ? 5 : 10)) {
       lines.push(
         `| \`${directory.path}\` | ${directory.files} | ${formatBytes(directory.bytes)} |`,
       );
@@ -144,11 +264,30 @@ export function renderContextMarkdown(map: RepoMap): string {
   );
   if (map.tests.files.length > 0) {
     lines.push('');
-    for (const testFile of map.tests.files.slice(0, 10)) {
-      lines.push(`- \`${testFile}\``);
+    const testRenderLimit = summaryMode ? 5 : 10;
+    const sourceMappings = map.tests.sourceMappings ?? [];
+    const mappingsByTest = new Map<string, typeof sourceMappings>();
+    for (const mapping of sourceMappings) {
+      const existing = mappingsByTest.get(mapping.testPath) ?? [];
+      existing.push(mapping);
+      mappingsByTest.set(mapping.testPath, existing);
     }
-    if (map.tests.files.length > 10) {
-      lines.push(`- …and ${map.tests.files.length - 10} more`);
+    const mappingRenderLimit = summaryMode ? 3 : 5;
+
+    for (const testFile of map.tests.files.slice(0, testRenderLimit)) {
+      const testSources = mappingsByTest.get(testFile) ?? [];
+      if (testSources.length === 0) {
+        lines.push(`- \`${testFile}\``);
+        continue;
+      }
+      const renderedSources = testSources.slice(0, mappingRenderLimit).map(
+        (mapping) => `\`${mapping.sourcePath}\` (${mapping.reason})`,
+      );
+      const remaining = testSources.length - renderedSources.length;
+      lines.push(`- \`${testFile}\` → ${renderedSources.join(', ')}${remaining > 0 ? `, …and ${remaining} more` : ''}`);
+    }
+    if (map.tests.files.length > testRenderLimit) {
+      lines.push(`- …and ${map.tests.files.length - testRenderLimit} more`);
     }
   }
   lines.push('');
@@ -158,12 +297,15 @@ export function renderContextMarkdown(map: RepoMap): string {
   if (map.manifests.length === 0 && map.config.length === 0) {
     lines.push('No manifests or config files detected.');
   } else {
-    for (const manifest of map.manifests) {
+    for (const manifest of renderedManifests) {
       lines.push(`- \`${manifest.path}\` — ${manifest.kind}`);
     }
-    for (const configFile of map.config) {
+    for (const configFile of renderedConfig) {
       lines.push(`- \`${configFile.path}\` — ${configFile.kind}`);
     }
+    const renderedCount = renderedManifests.length + renderedConfig.length;
+    const totalCount = map.manifests.length + map.config.length;
+    if (renderedCount < totalCount) lines.push(`- …and ${totalCount - renderedCount} more`);
   }
   lines.push('');
 

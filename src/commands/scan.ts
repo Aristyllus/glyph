@@ -1,7 +1,10 @@
 import path from 'node:path';
 import pc from 'picocolors';
 import {
+  DEFAULT_MAX_DEPTH,
+  DEFAULT_MAX_FILES,
   DEFAULT_OUT_DIR,
+  DEFAULT_SCAN_TIME_BUDGET_MS,
   defaultScanOptions,
   type OutputFormat,
 } from '../config.js';
@@ -14,6 +17,10 @@ export interface ScanCliOptions {
   include?: string[];
   exclude?: string[];
   maxFileSize?: string;
+  maxFiles?: string;
+  maxDepth?: string;
+  scanTimeBudget?: string;
+  summary?: boolean;
   llm?: boolean;
   offline?: boolean;
   redact?: boolean;
@@ -35,6 +42,24 @@ function parseMaxFileSizeKb(value: string): number {
   return parsed;
 }
 
+function parsePositiveInteger(value: string, flag: string, description: string): number {
+  if (!/^\d+$/.test(value.trim())) throw new Error(`Invalid ${flag} "${value}". Use a ${description}.`);
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`Invalid ${flag} "${value}". Use a ${description}.`);
+  }
+  return parsed;
+}
+
+function parseNonnegativeInteger(value: string, flag: string, description: string): number {
+  if (!/^\d+$/.test(value.trim())) throw new Error(`Invalid ${flag} "${value}". Use a ${description}.`);
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`Invalid ${flag} "${value}". Use a ${description}.`);
+  }
+  return parsed;
+}
+
 export async function runScanCommand(
   target: string,
   cli: ScanCliOptions,
@@ -52,6 +77,22 @@ export async function runScanCommand(
     include: cli.include ?? [],
     exclude: cli.exclude ?? [],
     maxFileSizeBytes: parseMaxFileSizeKb(cli.maxFileSize ?? '512') * 1024,
+    maxFiles: parsePositiveInteger(
+      cli.maxFiles ?? String(DEFAULT_MAX_FILES),
+      '--max-files',
+      'positive integer number of files',
+    ),
+    maxDepth: parseNonnegativeInteger(
+      cli.maxDepth ?? String(DEFAULT_MAX_DEPTH),
+      '--max-depth',
+      'nonnegative integer directory depth',
+    ),
+    scanTimeBudgetMs: parsePositiveInteger(
+      cli.scanTimeBudget ?? String(DEFAULT_SCAN_TIME_BUDGET_MS),
+      '--scan-time-budget',
+      'positive integer number of milliseconds',
+    ),
+    summaryMode: cli.summary ?? false,
     redact: cli.redact !== false,
     quiet: cli.quiet ?? false,
     verbose: cli.verbose ?? false,
@@ -61,6 +102,13 @@ export async function runScanCommand(
   const startedAt = Date.now();
   const result = await scanRepository(options);
   const duration = Date.now() - startedAt;
+
+  const truncation = result.map.repo.truncation;
+  if (truncation.truncated) {
+    const reasons = truncation.reasons.length > 0 ? truncation.reasons.join(', ') : 'scan-truncated';
+    process.stderr.write(`glyph: warning: scan truncated (${reasons}); results are partial\n`);
+    for (const warning of truncation.warnings) process.stderr.write(`glyph: warning: ${warning}\n`);
+  }
 
   if (cli.json) {
     process.stdout.write(`${JSON.stringify(result.map, null, 2)}\n`);

@@ -35,6 +35,18 @@ export function renderAnalysisMarkdown(map: RepoMap): string {
     lines.push('');
   }
 
+  if (map.repo.truncation.truncated) {
+    lines.push('## Scan coverage');
+    lines.push('');
+    lines.push('**WARNING:** Scan truncated; results are partial.');
+    lines.push('');
+    lines.push(`- Reasons: ${map.repo.truncation.reasons.join(', ') || 'unknown'}`);
+    lines.push(`- Omitted files: ${map.repo.truncation.omittedFiles}${map.repo.truncation.discoveredComplete ? '' : '+'}`);
+    lines.push(`- Omitted directories: ${map.repo.truncation.omittedDirectories}${map.repo.truncation.discoveredComplete ? '' : '+'}`);
+    for (const warning of map.repo.truncation.warnings) lines.push(`- ${warning}`);
+    lines.push('');
+  }
+
   lines.push('## What Glyph did not check');
   lines.push('');
   lines.push(

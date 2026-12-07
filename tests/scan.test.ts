@@ -68,10 +68,13 @@ describe('scanRepository on fixtures/ts-basic', () => {
     expect(manifest?.name).toBe('glyph-fixture-ts-basic');
     expect(manifest?.scripts?.map((script) => script.name)).toEqual(['build', 'dev', 'test']);
 
-    expect(map.entryPoints).toContainEqual({
-      path: 'src/index.ts',
-      reason: 'package.json main',
-    });
+    expect(map.entryPoints).toContainEqual(
+      expect.objectContaining({
+        path: 'src/index.ts',
+        reason: 'package.json main',
+        confidence: 'high',
+      }),
+    );
 
     expect(map.tests.files).toContain('src/util.test.ts');
     expect(map.tests.frameworks).toContain('vitest');

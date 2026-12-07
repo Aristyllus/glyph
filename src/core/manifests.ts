@@ -2,6 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ConfigFile, FileEntry, ManifestInfo } from '../schema/repo-map.js';
 import { parseJsonc } from './jsonc.js';
+import {
+  hasWorkspacePatterns,
+  matchWorkspacePackage,
+  normalizeWorkspaces,
+  packageNoiseRank,
+  readPnpmWorkspacePackages,
+  workspacePatterns,
+} from './workspaces.js';
 
 export interface ManifestScanResult {
   manifests: ManifestInfo[];
@@ -42,20 +50,6 @@ function normalizeBin(value: unknown): string[] | undefined {
   return undefined;
 }
 
-function normalizeWorkspaces(value: unknown): string[] | undefined {
-  if (Array.isArray(value)) {
-    const patterns = value.filter((item): item is string => typeof item === 'string');
-    return patterns.length > 0 ? patterns : undefined;
-  }
-  if (isRecord(value) && Array.isArray(value.packages)) {
-    const patterns = value.packages.filter(
-      (item): item is string => typeof item === 'string',
-    );
-    return patterns.length > 0 ? patterns : undefined;
-  }
-  return undefined;
-}
-
 function normalizeScripts(value: unknown): ManifestInfo['scripts'] {
   if (!isRecord(value)) return undefined;
   const scripts = Object.entries(value)
@@ -65,10 +59,56 @@ function normalizeScripts(value: unknown): ManifestInfo['scripts'] {
   return scripts.length > 0 ? scripts : undefined;
 }
 
+function normalizeExports(value: unknown): string[] | undefined {
+  const targets: string[] = [];
+  collectExports(value, targets);
+  const unique = [...new Set(targets)].sort();
+  return unique.length > 0 ? unique : undefined;
+}
+
+function collectExports(value: unknown, targets: string[]): void {
+  if (typeof value === 'string') {
+    addExportTarget(value, targets);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectExports(item, targets);
+    return;
+  }
+  if (!isRecord(value)) return;
+
+  const entries = Object.entries(value);
+  const hasSubpaths = entries.some(([key]) => key === '.' || key.startsWith('.'));
+  if (hasSubpaths) {
+    if ('.' in value) collectExports(value['.'], targets);
+    return;
+  }
+
+  for (const [condition, nested] of entries) {
+    if (condition === 'types') continue;
+    collectExports(nested, targets);
+  }
+}
+
+function addExportTarget(value: string, targets: string[]): void {
+  const target = value.replace(/^\.\//, '').replace(/^\//, '');
+  if (!target || target.includes('*')) return;
+  if (/\.d\.(?:ts|mts|cts)$/i.test(target)) return;
+  if (!/\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)$/i.test(target)) return;
+  targets.push(target);
+}
+
 function normalizeDependencyNames(value: unknown): string[] | undefined {
   if (!isRecord(value)) return undefined;
   const names = Object.keys(value).sort();
   return names.length > 0 ? names : undefined;
+}
+
+function normalizePackageManager(value: unknown): string | undefined {
+  const raw = asString(value);
+  if (!raw) return undefined;
+  const name = raw.split('@')[0];
+  return name || undefined;
 }
 
 function classifyConfig(relPath: string): string | null {
@@ -85,6 +125,7 @@ function classifyConfig(relPath: string): string | null {
     return 'ci';
   }
   if (lower === '.gitlab-ci.yml') return 'ci';
+  if (lower === 'pnpm-workspace.yaml' || lower === 'pnpm-workspace.yml') return 'workspace';
   if (lower === 'makefile') return 'make';
   if (
     /^(eslint|prettier|vitest|jest|playwright|cypress|tailwind|postcss|vite|next|nuxt|astro|svelte|webpack|rollup|tsup|babel)\.config\.(js|mjs|cjs|ts|mts|cts)$/.test(
@@ -121,22 +162,49 @@ function detectPackageManager(
   return null;
 }
 
+function readPackageJsonFile(absolutePath: string): PackageJson | null {
+  try {
+    return parseJsonc<PackageJson>(fs.readFileSync(absolutePath, 'utf8')) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function readManifests(
   root: string,
   files: readonly FileEntry[],
 ): ManifestScanResult {
   const manifests: ManifestInfo[] = [];
-  const packagePaths = files
+  const discoveredPackagePaths = files
     .filter((file) => path.posix.basename(file.path) === 'package.json')
     .map((file) => file.path)
-    .sort()
-    .slice(0, 40);
+    .sort();
+
+  const rootPackageJson = readPackageJsonFile(path.join(root, 'package.json'));
+  const pnpmWorkspacePackages = readPnpmWorkspacePackages(root);
+  const rootWorkspaces = normalizeWorkspaces(rootPackageJson?.workspaces) ?? [];
+  const workspacePatternList = workspacePatterns(rootWorkspaces, pnpmWorkspacePackages);
+  const matchingWorkspace = hasWorkspacePatterns(workspacePatternList);
+
+  function packageRank(packageJsonPath: string): number {
+    if (packageJsonPath === 'package.json') return 0;
+    if (matchingWorkspace && matchWorkspacePackage(packageJsonPath, workspacePatternList)) return 1;
+    return packageNoiseRank(packageJsonPath);
+  }
+
+  const packagePaths = discoveredPackagePaths.sort((a, b) => packageRank(a) - packageRank(b));
 
   for (const relPath of packagePaths) {
     const absolutePath = path.join(root, relPath);
     try {
-      const parsed = parseJsonc<PackageJson>(fs.readFileSync(absolutePath, 'utf8'));
+      const parsed = readPackageJsonFile(absolutePath);
       if (!parsed) continue;
+
+      let workspaces = normalizeWorkspaces(parsed.workspaces);
+      if (relPath === 'package.json') {
+        const merged = [...new Set([...(workspaces ?? []), ...pnpmWorkspacePackages])];
+        workspaces = merged.length > 0 ? merged : undefined;
+      }
 
       manifests.push({
         path: relPath,
@@ -146,15 +214,13 @@ export function readManifests(
         scripts: normalizeScripts(parsed.scripts),
         dependencies: normalizeDependencyNames(parsed.dependencies),
         devDependencies: normalizeDependencyNames(parsed.devDependencies),
-        workspaces: normalizeWorkspaces(parsed.workspaces),
+        workspaces,
         main: asString(parsed.main),
         module: asString(parsed.module),
         bin: normalizeBin(parsed.bin),
         hasExports: parsed.exports !== undefined,
-        packageManager:
-          typeof parsed.packageManager === 'string'
-            ? parsed.packageManager.split('@')[0]
-            : undefined,
+        exports: normalizeExports(parsed.exports),
+        packageManager: normalizePackageManager(parsed.packageManager),
       });
     } catch {
       // A broken package.json should not abort the scan.

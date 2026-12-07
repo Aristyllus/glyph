@@ -41,13 +41,26 @@ npx @aristyllus/glyph scan ./path/to/repo
 
 ## What it does
 
-- Walks the working tree, honoring `.gitignore` and `.glyphignore`.
-- Reads repository metadata: `package.json` files, workspaces, lockfiles,
-  `tsconfig`, test and CI configuration.
-- Detects languages, layout, entry points, test files, and test frameworks.
+- Walks the working tree, honoring root + nested `.gitignore` and `.glyphignore`.
+- Reads repository metadata: `package.json` files, `tsconfig`, lockfiles, test
+  and CI configuration, and npm/Yarn/pnpm workspaces, including
+  `pnpm-workspace.yaml`.
+- Renders root + per-workspace-package scripts with correctly scoped run
+  commands; preserves which package owns each script.
+- Detects languages, layout, common test-directory/name patterns, test
+  frameworks, package `exports`, and nested/framework entry points.
+- Adds a deterministic `CONTEXT.md` `Start here` reading order (root orientation,
+  entry points, representative layout picks, largest + central-by-path modules;
+  full import graph is Phase 2) and `Key directories` one-line summaries.
+- Maps recognized tests to source files using `__tests__`, `.test` / `.spec`,
+  `*Spec` / `*Test`, directory conventions, relative imports, `require`,
+  re-exports, and `jest.mock` / `vi.mock`.
+- Labels every entry point `high`, `medium`, or `low` confidence with a reason;
+  explicit `package.json` `main`, `module`, `bin`, `exports`, `src/index`,
+  framework routes, and workspace packages are preferred.
 - Reports deterministic risks: missing README/license/CI/lockfile/tests,
   TypeScript without a tsconfig, oversized files, dirty worktree.
-- Records an audit log of every read and skip.
+- Skips generated/vendored noise; records an audit log of every read and skip.
 
 ## What it does not do
 
@@ -72,6 +85,10 @@ glyph scan [path] [options]
 | `--include <glob...>` | all | Only scan files matching these globs. |
 | `--exclude <glob...>` | none | Skip files matching these globs. |
 | `--max-file-size <kb>` | `512` | Skip files larger than this many KB. |
+| `--max-files <n>` | `20000` | Stop scanning after this many files; emit `truncation`. |
+| `--max-depth <n>` | `32` | Maximum directory recursion depth; root is `0`. |
+| `--scan-time-budget <ms>` | `30000` | Check time budget between files; stop starting new files after expiry. |
+| `--summary` | off | Concise rendered output for oversized repositories. |
 | `--no-llm` | on | Disable model synthesis (accepted for forward compatibility). |
 | `--offline` | on | Do not use the network (accepted for forward compatibility). |
 | `--no-redact` | off | Do not skip files that look like secrets. |
@@ -87,6 +104,11 @@ glyph scan [path] [options]
   are skipped by default; `.env.example` and `.env.sample` are allowed.
 - **Output-aware ignoring.** The output directory is excluded from the scan, so
   repeated runs do not pick up their own reports.
+- **Bounded scans.** `--max-files`, `--max-depth`, `--scan-time-budget`, and
+  `--summary` bound oversized repositories. `repo-map.json` records
+  `repo.truncation` reasons + omitted counts; `CONTEXT.md`, `analysis.md`, CLI,
+  and quiet runs surface clear truncation warnings. Memory holds only scanned
+  file metadata up to `--max-files`; file contents aren't read just for stats.
 - **Audited.** `run.log` records file reads, skips, and output writes as JSONL.
 
 ## Development

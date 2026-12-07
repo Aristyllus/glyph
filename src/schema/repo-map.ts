@@ -39,17 +39,38 @@ export const ManifestSchema = z.object({
   module: z.string().optional(),
   bin: z.array(z.string()).optional(),
   hasExports: z.boolean().optional(),
+  exports: z.array(z.string()).optional(),
   packageManager: z.string().optional(),
 });
+
+export const ConfidenceSchema = z.enum(['high', 'medium', 'low']);
 
 export const EntryPointSchema = z.object({
   path: z.string(),
   reason: z.string(),
+  confidence: ConfidenceSchema,
+  confidenceReason: z.string(),
+});
+
+export const TestSourceReasonSchema = z.enum([
+  'filename',
+  'tests-directory',
+  'spec-suffix',
+  'import',
+  'mock',
+  'reexport',
+]);
+
+export const TestSourceMappingSchema = z.object({
+  testPath: z.string(),
+  sourcePath: z.string(),
+  reason: TestSourceReasonSchema,
 });
 
 export const TestInfoSchema = z.object({
   files: z.array(z.string()),
   frameworks: z.array(z.string()),
+  sourceMappings: z.array(TestSourceMappingSchema),
 });
 
 export const ConfigFileSchema = z.object({
@@ -69,6 +90,25 @@ export const GitInfoSchema = z.object({
   commit: z.string().nullable(),
   dirty: z.boolean(),
   remote: z.string().nullable(),
+});
+
+export const TruncationReasonSchema = z.enum([
+  'max-files',
+  'max-depth',
+  'scan-time-budget',
+]);
+
+export const ScanTruncationSchema = z.object({
+  truncated: z.boolean(),
+  summaryMode: z.boolean(),
+  reasons: z.array(TruncationReasonSchema),
+  maxFiles: z.number().int().nonnegative(),
+  maxDepth: z.number().int().nonnegative(),
+  scanTimeBudgetMs: z.number().int().nonnegative(),
+  omittedFiles: z.number().int().nonnegative(),
+  omittedDirectories: z.number().int().nonnegative(),
+  discoveredComplete: z.boolean(),
+  warnings: z.array(z.string()),
 });
 
 export const RepoMapSchema = z.object({
@@ -94,6 +134,7 @@ export const RepoMapSchema = z.object({
       tooLarge: z.number().int().nonnegative(),
       redacted: z.number().int().nonnegative(),
     }),
+    truncation: ScanTruncationSchema,
   }),
   languages: z.array(LanguageStatSchema),
   layout: z.array(DirectoryStatSchema),
@@ -115,7 +156,10 @@ export type DirectoryStat = z.infer<typeof DirectoryStatSchema>;
 export type FileEntry = z.infer<typeof FileEntrySchema>;
 export type ManifestInfo = z.infer<typeof ManifestSchema>;
 export type EntryPoint = z.infer<typeof EntryPointSchema>;
+export type Confidence = z.infer<typeof ConfidenceSchema>;
 export type TestInfo = z.infer<typeof TestInfoSchema>;
+export type TestSourceMapping = z.infer<typeof TestSourceMappingSchema>;
+export type TestSourceReason = z.infer<typeof TestSourceReasonSchema>;
 export type ConfigFile = z.infer<typeof ConfigFileSchema>;
 export type RiskFinding = z.infer<typeof RiskFindingSchema>;
 export type GitInfo = z.infer<typeof GitInfoSchema>;

@@ -1,8 +1,6 @@
 import path from 'node:path';
 import type { FileEntry, ManifestInfo, TestInfo } from '../schema/repo-map.js';
-
-const TEST_PATTERN =
-  /(^|\/)(__tests__\/.*|.*\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs))$/;
+import { isRecognizedTestFile } from './test-mapping.js';
 
 const FRAMEWORKS: Array<{ dependency: string; name: string; config: RegExp }> = [
   { dependency: 'vitest', name: 'vitest', config: /^vitest\.config\./ },
@@ -18,7 +16,7 @@ export function findTests(
   manifests: readonly ManifestInfo[],
 ): TestInfo {
   const testFiles = files
-    .filter((file) => TEST_PATTERN.test(file.path))
+    .filter((file) => isRecognizedTestFile(file.path))
     .map((file) => file.path)
     .sort();
 
@@ -28,21 +26,54 @@ export function findTests(
     for (const dependency of manifest.devDependencies ?? []) dependencies.add(dependency);
   }
 
+  const scripts = manifests
+    .flatMap((manifest) => manifest.scripts ?? [])
+    .map((script) => `${script.name} ${script.command}`)
+    .join('\n');
+
+  const hasConfig = (pattern: RegExp): boolean =>
+    files.some((file) => pattern.test(path.posix.basename(file.path)));
+  const hasPath = (pattern: RegExp): boolean => files.some((file) => pattern.test(file.path));
+
   const frameworks = new Set<string>();
   for (const framework of FRAMEWORKS) {
     if (dependencies.has(framework.dependency)) {
       frameworks.add(framework.name);
       continue;
     }
-
-    const hasConfig = files.some((file) =>
-      framework.config.test(path.posix.basename(file.path)),
-    );
-    if (hasConfig) frameworks.add(framework.name);
+    if (hasConfig(framework.config)) frameworks.add(framework.name);
   }
+
+  if (
+    dependencies.has('mocha') ||
+    hasConfig(/^\.mocharc/) ||
+    /(?:^|\s|&&|\|\|)mocha(?:\s|$)/m.test(scripts)
+  ) {
+    frameworks.add('mocha');
+  }
+
+  if (
+    dependencies.has('jasmine') ||
+    dependencies.has('jasmine-core') ||
+    dependencies.has('karma-jasmine') ||
+    hasConfig(/^jasmine(?:\.json)?$/i) ||
+    hasConfig(/^SpecRunner\.html$/i) ||
+    hasPath(/(^|\/)jasmine\.json$/i) ||
+    hasPath(/(^|\/)spec\/support\/jasmine\.json$/i) ||
+    hasPath(/(^|\/)test\/jasmine\/(?:lib|spec)\//i)
+  ) {
+    frameworks.add('jasmine');
+  }
+
+  if (dependencies.has('karma') || hasConfig(/^karma\.conf\./)) frameworks.add('karma');
+  if (dependencies.has('tap') || dependencies.has('node-tap') || hasConfig(/^\.taprc$/)) {
+    frameworks.add('tap');
+  }
+  if (/\bnode(?:\.exe)?\s+(?:[^\n]*\s)?--test\b/.test(scripts)) frameworks.add('node-test');
 
   return {
     files: testFiles,
     frameworks: [...frameworks].sort(),
+    sourceMappings: [],
   };
 }

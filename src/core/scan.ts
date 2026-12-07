@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import fg from 'fast-glob';
 import { minimatch } from 'minimatch';
 import type { ScanOptions } from '../config.js';
 import {
@@ -25,6 +24,7 @@ import {
 } from './fs.js';
 import { readManifests } from './manifests.js';
 import { findRisks } from './risks.js';
+import { findTestSourceMappings } from './test-mapping.js';
 import { findTests } from './tests.js';
 import { writeJson } from '../render/json.js';
 import { renderContextMarkdown } from '../render/context-md.js';
@@ -42,6 +42,53 @@ const GLOB_IGNORE = [
   '**/.turbo/**',
   '**/.vercel/**',
 ];
+
+const PRUNE_DIRECTORIES = new Set([
+  '.git',
+  '.glyph',
+  'node_modules',
+  '.next',
+  '.nuxt',
+  '.output',
+  '.svelte-kit',
+  'dist',
+  'build',
+  'out',
+  'coverage',
+  '.cache',
+  '.turbo',
+  '.vercel',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'vendor',
+  'target',
+  '.docusaurus',
+  '.cache-loader',
+  'storybook-static',
+  '__generated__',
+  'generated',
+  'tmp',
+  'temp',
+  'third_party',
+  'third-party',
+]);
+
+const PROTECTED_FILE_PRIORITY = new Map<string, number>([
+  ['package.json', 0],
+  ['pnpm-workspace.yaml', 1],
+  ['pnpm-workspace.yml', 1],
+  ['package-lock.json', 2],
+  ['pnpm-lock.yaml', 2],
+  ['yarn.lock', 2],
+  ['bun.lockb', 2],
+  ['tsconfig.json', 3],
+  ['jsconfig.json', 3],
+  ['readme.md', 4],
+  ['license', 4],
+  ['.gitignore', 4],
+  ['.glyphignore', 4],
+]);
 
 export interface ScanResult {
   map: RepoMap;
@@ -65,8 +112,11 @@ function matchesAny(relPath: string, patterns: readonly string[]): boolean {
   return patterns.some((pattern) => minimatch(relPath, pattern, { dot: true }));
 }
 
+type TruncationReason = 'max-files' | 'max-depth' | 'scan-time-budget';
+
 export async function scanRepository(options: ScanOptions): Promise<ScanResult> {
-  const startedAt = Date.now();
+  const now = options.now ?? Date.now;
+  const startedAt = now();
   const root = path.resolve(options.root);
 
   if (!fs.existsSync(root)) {
@@ -89,43 +139,68 @@ export async function scanRepository(options: ScanOptions): Promise<ScanResult> 
     : [];
   const matcher = createIgnoreMatcher(root, extraIgnore);
 
-  const entries = await fg('**/*', {
-    cwd: root,
-    dot: true,
-    onlyFiles: true,
-    followSymbolicLinks: false,
-    ignore: GLOB_IGNORE,
-    absolute: false,
-  });
+  const maxFiles = Math.max(1, Math.floor(options.maxFiles));
+  const maxDepth = Math.max(0, Math.floor(options.maxDepth));
+  const scanTimeBudgetMs = Math.max(0, Math.floor(options.scanTimeBudgetMs));
+  const summaryMode = options.summaryMode;
 
   const files: FileEntry[] = [];
   const skipped = { ignored: 0, binary: 0, tooLarge: 0, redacted: 0 };
+  const truncationReasons = new Set<TruncationReason>();
+  let discoveredFiles = 0;
+  let omittedFiles = 0;
+  let omittedDirectories = 0;
+  let discoveredComplete = true;
 
-  for (const entry of entries) {
-    const relPath = toPosix(entry);
+  function markTruncated(reason: TruncationReason): void {
+    truncationReasons.add(reason);
+    discoveredComplete = false;
+  }
+
+  function timeExpired(): boolean {
+    return now() - startedAt >= scanTimeBudgetMs;
+  }
+
+  function checkStopScanning(): boolean {
+    if (files.length >= maxFiles) {
+      markTruncated('max-files');
+      return true;
+    }
+    if (timeExpired()) {
+      markTruncated('scan-time-budget');
+      return true;
+    }
+    return false;
+  }
+
+  async function scanFile(relPath: string): Promise<void> {
+    if (checkStopScanning()) {
+      omittedFiles += 1;
+      return;
+    }
 
     if (matcher.isIgnored(relPath)) {
       skipped.ignored += 1;
       audit.log('file.skip', { path: relPath, reason: 'ignored' });
-      continue;
+      return;
     }
 
     if (options.include.length > 0 && !matchesAny(relPath, options.include)) {
       skipped.ignored += 1;
       audit.log('file.skip', { path: relPath, reason: 'not-included' });
-      continue;
+      return;
     }
 
     if (options.exclude.length > 0 && matchesAny(relPath, options.exclude)) {
       skipped.ignored += 1;
       audit.log('file.skip', { path: relPath, reason: 'excluded' });
-      continue;
+      return;
     }
 
     if (options.redact && isSensitiveFileName(relPath)) {
       skipped.redacted += 1;
       audit.log('file.redact', { path: relPath, reason: 'sensitive' });
-      continue;
+      return;
     }
 
     const absolutePath = path.join(root, relPath);
@@ -136,25 +211,25 @@ export async function scanRepository(options: ScanOptions): Promise<ScanResult> 
       if (!fileStat.isFile()) {
         skipped.ignored += 1;
         audit.log('file.skip', { path: relPath, reason: 'not-a-file' });
-        continue;
+        return;
       }
       size = fileStat.size;
     } catch {
       skipped.ignored += 1;
       audit.log('file.skip', { path: relPath, reason: 'stat-failed' });
-      continue;
+      return;
     }
 
     if (size > options.maxFileSizeBytes) {
       skipped.tooLarge += 1;
       audit.log('file.skip', { path: relPath, reason: 'too-large', bytes: size });
-      continue;
+      return;
     }
 
     if (isKnownBinary(relPath)) {
       skipped.binary += 1;
       audit.log('file.skip', { path: relPath, reason: 'binary' });
-      continue;
+      return;
     }
 
     let language = detectLanguage(relPath);
@@ -163,24 +238,140 @@ export async function scanRepository(options: ScanOptions): Promise<ScanResult> 
         if (isBinaryFile(absolutePath)) {
           skipped.binary += 1;
           audit.log('file.skip', { path: relPath, reason: 'binary' });
-          continue;
+          return;
         }
       } catch {
         skipped.binary += 1;
         audit.log('file.skip', { path: relPath, reason: 'binary-check-failed' });
-        continue;
+        return;
       }
       language = 'Other';
+    }
+
+    if (checkStopScanning()) {
+      omittedFiles += 1;
+      return;
     }
 
     files.push({ path: relPath, language, bytes: size });
     audit.log('file.read', { path: relPath, bytes: size });
   }
 
+  function directoryIgnored(relPath: string): boolean {
+    return matchesAny(relPath + '/__glyph_probe__', GLOB_IGNORE);
+  }
+
+  async function scanDirectory(absoluteDir: string, relativeDir: string, depth: number): Promise<void> {
+    if (checkStopScanning()) return;
+
+    let directoryEntries: fs.Dirent[];
+    try {
+      directoryEntries = await fs.promises.readdir(absoluteDir, { withFileTypes: true });
+    } catch {
+      skipped.ignored += 1;
+      audit.log('file.skip', { path: relativeDir, reason: 'stat-failed' });
+      return;
+    }
+
+    const fileEntries = directoryEntries.filter((entry) => entry.isFile());
+    const directoryEntriesOnly = directoryEntries
+      .filter((entry) => entry.isDirectory())
+      .filter((entry) => {
+        const relPath = toPosix(relativeDir ? `${relativeDir}/${entry.name}` : entry.name);
+        const lowerName = entry.name.toLowerCase();
+        return (
+          !PRUNE_DIRECTORIES.has(lowerName) &&
+          !directoryIgnored(relPath) &&
+          !matchesAny(relPath, options.exclude)
+        );
+      });
+    const symlinkEntries = directoryEntries.filter((entry) => entry.isSymbolicLink());
+
+    fileEntries.sort((a, b) => {
+      const aName = a.name.toLowerCase();
+      const bName = b.name.toLowerCase();
+      const aPriority = PROTECTED_FILE_PRIORITY.get(aName) ?? 99;
+      const bPriority = PROTECTED_FILE_PRIORITY.get(bName) ?? 99;
+      return aPriority - bPriority || a.name.localeCompare(b.name);
+    });
+    directoryEntriesOnly.sort((a, b) => a.name.localeCompare(b.name));
+    symlinkEntries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of symlinkEntries) {
+      const relPath = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
+      skipped.ignored += 1;
+      audit.log('file.skip', { path: toPosix(relPath), reason: 'symlink' });
+    }
+
+    for (const entry of fileEntries) {
+      if (checkStopScanning()) break;
+      const relPath = toPosix(relativeDir ? `${relativeDir}/${entry.name}` : entry.name);
+      discoveredFiles += 1;
+      await scanFile(relPath);
+    }
+
+    if (timeExpired()) {
+      markTruncated('scan-time-budget');
+      return;
+    }
+
+    for (const entry of directoryEntriesOnly) {
+      const relPath = toPosix(relativeDir ? `${relativeDir}/${entry.name}` : entry.name);
+
+      if (checkStopScanning()) break;
+      if (depth >= maxDepth) {
+        omittedDirectories += 1;
+        markTruncated('max-depth');
+        continue;
+      }
+
+      await scanDirectory(path.join(absoluteDir, entry.name), relPath, depth + 1);
+      if (checkStopScanning()) break;
+    }
+  }
+
+  await scanDirectory(root, '', 0);
+  files.sort((a, b) => a.path.localeCompare(b.path));
+
+  if (
+    (truncationReasons.has('max-files') || truncationReasons.has('scan-time-budget')) &&
+    omittedFiles === 0
+  ) {
+    omittedFiles = 1;
+  }
+  const truncationReasonsSorted = [...truncationReasons].sort();
+  const warnings: string[] = [];
+  if (truncationReasons.has('max-files')) {
+    warnings.push(`Stopped after scanning ${maxFiles} files; results are partial. Increase --max-files or narrow scan scope.`);
+  }
+  if (truncationReasons.has('max-depth')) {
+    warnings.push(`Skipped directories deeper than max depth ${maxDepth}; results are partial. Increase --max-depth.`);
+  }
+  if (truncationReasons.has('scan-time-budget')) {
+    warnings.push(`Scan time budget ${scanTimeBudgetMs}ms expired; results are partial. Increase --scan-time-budget.`);
+  }
+
+  const truncation = {
+    truncated: truncationReasons.size > 0,
+    summaryMode,
+    reasons: truncationReasonsSorted,
+    maxFiles,
+    maxDepth,
+    scanTimeBudgetMs,
+    omittedFiles,
+    omittedDirectories,
+    discoveredComplete,
+    warnings,
+  };
+
   const git = readGitInfo(root);
   const { manifests, config, packageManager } = readManifests(root, files);
   const entryPoints = findEntryPoints(files, manifests);
-  const tests = findTests(files, manifests);
+  const testInfo = findTests(files, manifests);
+  const tests = {
+    ...testInfo,
+    sourceMappings: findTestSourceMappings(root, files, testInfo.files),
+  };
   const risks = findRisks({
     files,
     manifests,
@@ -208,11 +399,12 @@ export async function scanRepository(options: ScanOptions): Promise<ScanResult> 
     },
     git,
     repo: {
-      discoveredFiles: entries.length,
+      discoveredFiles,
       scannedFiles: files.length,
       totalBytes,
       packageManager,
       skipped,
+      truncation,
     },
     languages,
     layout,
@@ -250,9 +442,9 @@ export async function scanRepository(options: ScanOptions): Promise<ScanResult> 
   }
 
   audit.log('scan.complete', {
-    durationMs: Date.now() - startedAt,
+    durationMs: now() - startedAt,
     files: files.length,
-    discovered: entries.length,
+    discovered: discoveredFiles,
   });
 
   return { map, outputs };
